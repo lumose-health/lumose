@@ -217,13 +217,20 @@ def calculate_insulin_remaining(
 ) -> float:
     """Calculate fraction of insulin remaining after elapsed time.
 
-    Uses a simplified exponential decay model. For rapid-acting insulin:
-    - Peak activity at ~1 hour
-    - Most insulin action complete by 4 hours
-    - Decay follows approximate curve: remaining = 1 - (t/DIA)^2 for t < DIA
+    Uses the bilinear insulin action model from OpenAPS oref0
+    (``iobCalcBilinear`` in lib/iob/calculate.js), the curve loop systems
+    use: insulin activity rises linearly to a peak at 75 minutes and then
+    falls linearly to zero at the end of the DIA window, with the
+    remaining-IoB quadratics fitted to that activity triangle on
+    5-minute increments. Times are scaled by ``3.0 / dia_hours`` so the
+    fixed 75-minute peak / 180-minute end constants apply to any DIA.
 
-    This is a simplified model. Real insulin curves are more complex but this
-    provides a reasonable approximation for projection purposes.
+    For the default 4-hour DIA this keeps ~83% at 1 h, ~41% at 2 h and
+    ~10% at 3 h -- the previous ``1 - (t/DIA)^2`` parabola kept 94%,
+    75% and 44% at the same points, overstating projected IoB (issue
+    #1075). The exponential oref0 curve is a valid alternative but needs
+    a per-user peak (and insulin type); the bilinear model needs only the
+    DIA the platform already stores.
 
     Args:
         elapsed_hours: Hours since insulin was delivered
@@ -237,10 +244,21 @@ def calculate_insulin_remaining(
     if elapsed_hours >= dia_hours:
         return 0.0
 
-    # Parabolic decay model: steeper at the end
-    # This approximates the bilinear model commonly used in loop systems
-    t_ratio = elapsed_hours / dia_hours
-    remaining = 1.0 - (t_ratio * t_ratio)
+    # oref0 bilinear constants (minutes): peak activity at 75, end at 180
+    # (the end is covered by the elapsed >= DIA guard above), fitted for a
+    # 3-hour DIA; scaled to the user's DIA below.
+    peak_minutes = 75.0
+    default_dia_hours = 3.0
+
+    scaled_minutes = (default_dia_hours / dia_hours) * (elapsed_hours * 60.0)
+    if scaled_minutes < peak_minutes:
+        # Rising phase: x1 counts 5-minute increments since the bolus (+1).
+        x1 = (scaled_minutes / 5.0) + 1.0
+        remaining = (-0.001852 * x1 * x1) + (0.001852 * x1) + 1.0
+    else:
+        # Falling phase: x2 counts 5-minute increments past the peak.
+        x2 = (scaled_minutes - peak_minutes) / 5.0
+        remaining = (0.001323 * x2 * x2) - (0.054233 * x2) + 0.555560
 
     return max(0.0, min(1.0, remaining))
 

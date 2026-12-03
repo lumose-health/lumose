@@ -885,8 +885,8 @@ class TestNightscoutDoseDeduplication:
         )
 
         assert sorted(dose.units for dose in doses) == [2.0, 3.0]
-        # 2.0 * remaining(1h) + 3.0 * remaining(2h) = 1.6666 + 1.2144 = 2.881
-        assert _dose_iob(doses, reference_time) == pytest.approx(2.881)
+        # 2.0 * remaining(1h) + 3.0 * remaining(2h) = 1.66664 + 1.214304 = 2.880944
+        assert _dose_iob(doses, reference_time) == pytest.approx(2.880944)
 
 
 @pytest.mark.asyncio

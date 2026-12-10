@@ -73,9 +73,17 @@ class IoBProjection:
 
 
 # Insulin activity profile constants for rapid-acting insulin (Novolog/Humalog)
-# Based on exponential decay model with 4-hour duration of insulin action (DIA)
 INSULIN_DIA_HOURS = 4.0  # Duration of Insulin Action
 INSULIN_PEAK_HOURS = 1.0  # Time to peak activity
+
+# oref0's bilinear curve is fitted for a 3-hour DIA with activity peaking at
+# 75 minutes; other DIAs are handled by scaling time.
+_BILINEAR_FIT_DIA_HOURS = 3.0
+_BILINEAR_PEAK_MINUTES = 75.0
+# oref0 raises any DIA below the fitted one before using the curve
+# (lib/iob/total.js). Stored DIA may be shorter (see InsulinConfigUpdate),
+# so the projection applies the same floor.
+MIN_CURVE_DIA_HOURS = _BILINEAR_FIT_DIA_HOURS
 
 # Defensive ceiling on a single dose's contribution to projected IoB (units).
 # The engine sums `pump_events.units` read straight from the table; a corrupt
@@ -217,40 +225,33 @@ def calculate_insulin_remaining(
 ) -> float:
     """Calculate fraction of insulin remaining after elapsed time.
 
-    Uses the bilinear insulin action model from OpenAPS oref0
-    (``iobCalcBilinear`` in lib/iob/calculate.js), the curve loop systems
-    use: insulin activity rises linearly to a peak at 75 minutes and then
-    falls linearly to zero at the end of the DIA window, with the
-    remaining-IoB quadratics fitted to that activity triangle on
-    5-minute increments. Times are scaled by ``3.0 / dia_hours`` so the
-    fixed 75-minute peak / 180-minute end constants apply to any DIA.
+    Port of OpenAPS oref0's bilinear model (``iobCalcBilinear`` in
+    lib/iob/calculate.js). Elapsed time is scaled from the user's DIA to
+    the 3-hour DIA the curve was fitted for, so the peak moves with the
+    DIA (100 minutes at 4 h). DIAs below ``MIN_CURVE_DIA_HOURS`` are
+    raised to it, as oref0 does. With the default 4-hour DIA about 83%,
+    41% and 10% of a dose remains at 1, 2 and 3 hours.
 
-    For the default 4-hour DIA this keeps ~83% at 1 h, ~41% at 2 h and
-    ~10% at 3 h -- the previous ``1 - (t/DIA)^2`` parabola kept 94%,
-    75% and 44% at the same points, overstating projected IoB (issue
-    #1075). The exponential oref0 curve is a valid alternative but needs
-    a per-user peak (and insulin type); the bilinear model needs only the
-    DIA the platform already stores.
+    The oref0 fit is not perfectly smooth: the value rises by about 4e-5
+    across the peak and reaches 0 slightly before the end of the DIA,
+    then climbs back to about 1e-4. Both are kept to stay identical to
+    oref0 and are far below any displayed precision.
 
     Args:
         elapsed_hours: Hours since insulin was delivered
         dia_hours: Duration of insulin action (default 4 hours)
 
     Returns:
-        Fraction of insulin activity remaining (0.0 to 1.0)
+        Fraction of the dose still on board (0.0 to 1.0)
     """
+    dia_hours = max(dia_hours, MIN_CURVE_DIA_HOURS)
     if elapsed_hours <= 0:
         return 1.0
     if elapsed_hours >= dia_hours:
         return 0.0
 
-    # oref0 bilinear constants (minutes): peak activity at 75, end at 180
-    # (the end is covered by the elapsed >= DIA guard above), fitted for a
-    # 3-hour DIA; scaled to the user's DIA below.
-    peak_minutes = 75.0
-    default_dia_hours = 3.0
-
-    scaled_minutes = (default_dia_hours / dia_hours) * (elapsed_hours * 60.0)
+    scaled_minutes = (_BILINEAR_FIT_DIA_HOURS / dia_hours) * (elapsed_hours * 60.0)
+    peak_minutes = _BILINEAR_PEAK_MINUTES
     if scaled_minutes < peak_minutes:
         # Rising phase: x1 counts 5-minute increments since the bolus (+1).
         x1 = (scaled_minutes / 5.0) + 1.0
@@ -327,8 +328,6 @@ def project_iob(
     if elapsed_hours <= 0:
         return confirmed_iob
 
-    # Calculate what fraction of the confirmed IoB would remain
-    # We use the simplified decay model here
     remaining_fraction = calculate_insulin_remaining(elapsed_hours, dia_hours)
 
     return confirmed_iob * remaining_fraction
@@ -493,11 +492,15 @@ async def get_iob_projection(
     Args:
         db: Database session
         user_id: User ID to query
-        dia_hours: Duration of insulin action (default 4 hours)
+        dia_hours: Duration of insulin action (default 4 hours). Values
+            below ``MIN_CURVE_DIA_HOURS`` are raised to it.
 
     Returns:
         IoBProjection with confirmed and projected values, or None if no data
     """
+    # Floor once here so the anchor lookback, the dose window and the decay
+    # curve all use the same DIA.
+    dia_hours = max(dia_hours, MIN_CURVE_DIA_HOURS)
     now = datetime.now(UTC)
 
     # Step 1: Get last pump-confirmed IoB (any age within DIA window)

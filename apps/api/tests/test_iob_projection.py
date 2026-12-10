@@ -5,6 +5,7 @@ Tests the insulin decay curve calculations and IoB projection endpoint.
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config import settings
 from src.core.security import hash_password
 from src.main import app
+from src.models.insulin_config import InsulinConfig
 from src.models.nightscout_connection import (
     NightscoutApiVersion,
     NightscoutAuthType,
@@ -23,6 +25,8 @@ from src.models.pump_data import PumpEvent, PumpEventType
 from src.models.user import User, UserRole
 from src.services.cgm_source import nightscout_source
 from src.services.iob_projection import (
+    _BILINEAR_FIT_DIA_HOURS,
+    _BILINEAR_PEAK_MINUTES,
     _DOSE_EVENT_TYPES,
     _MAX_SINGLE_DOSE_UNITS,
     INSULIN_DIA_HOURS,
@@ -153,22 +157,68 @@ class TestInsulinDecayCurve:
         # oref0 bilinear, DIA 4h: scaled 135 min past peak, x2 = 12
         assert remaining == pytest.approx(0.0953, rel=0.01)
 
-    def test_calculate_remaining_matches_oref0_bilinear_reference_points(self):
-        """Reference points from oref0's bilinear curve (issue #1075).
+    @pytest.mark.parametrize(
+        ("dia_hours", "elapsed_hours", "expected"),
+        [
+            # Values from oref0 lib/iob/calculate.js (88cf032a), bilinear
+            # curve, evaluated in node for a 1 U dose.
+            (3.0, 1.0, 0.711088),
+            (3.0, 2.0, 0.174626),
+            (3.5, 1.0, 0.785017),
+            (3.5, 2.0, 0.294472),
+            (3.5, 3.0, 0.028247),
+            (4.0, 1.0, 0.833320),
+            (4.0, 2.0, 0.404768),
+            (4.0, 3.0, 0.095276),
+            (8.0, 1.0, 0.954163),
+            (8.0, 4.0, 0.404768),
+            (8.0, 6.0, 0.095276),
+        ],
+    )
+    def test_calculate_remaining_matches_oref0_across_dia(
+        self, dia_hours, elapsed_hours, expected
+    ):
+        """The port matches oref0 across the supported DIA range."""
+        remaining = calculate_insulin_remaining(elapsed_hours, dia_hours)
+        assert remaining == pytest.approx(expected, abs=1e-5)
 
-        With DIA 4 h the oref0 curve keeps 83%, 41% and 10% of a dose at
-        1, 2 and 3 h -- the previous parabola kept 94%, 75% and 44%.
+    @pytest.mark.parametrize("dia_hours", [3.0, 4.0, 8.0])
+    def test_calculate_remaining_halves_meet_at_peak(self, dia_hours):
+        """Both halves of the curve agree at the DIA-scaled peak.
+
+        They differ by about 4e-5 there (oref0's fit), so the check sits
+        just either side of the peak with a matching tolerance.
         """
-        assert calculate_insulin_remaining(1.0) == pytest.approx(0.83, abs=0.01)
-        assert calculate_insulin_remaining(2.0) == pytest.approx(0.41, abs=0.01)
-        assert calculate_insulin_remaining(3.0) == pytest.approx(0.10, abs=0.01)
+        peak_hours = _BILINEAR_PEAK_MINUTES / 60.0 * dia_hours / _BILINEAR_FIT_DIA_HOURS
+        before = calculate_insulin_remaining(peak_hours - 1e-6, dia_hours)
+        after = calculate_insulin_remaining(peak_hours + 1e-6, dia_hours)
+        assert before == pytest.approx(0.55552, abs=1e-4)
+        assert after == pytest.approx(before, abs=1e-4)
 
-    def test_calculate_remaining_decreases_monotonically(self):
-        """Remaining insulin never increases as time passes (DIA 4h)."""
-        times = [i * 0.25 for i in range(17)]
-        remaining = [calculate_insulin_remaining(t) for t in times]
-        for earlier, later in zip(remaining, remaining[1:], strict=False):
-            assert earlier >= later
+    @pytest.mark.parametrize("dia_hours", [2.0, 2.5])
+    def test_calculate_remaining_raises_short_dia_to_fit(self, dia_hours):
+        """A DIA below the fitted 3 h is treated as 3 h, as oref0 does."""
+        for elapsed_hours in (0.5, 1.0, 2.0, 2.5):
+            assert calculate_insulin_remaining(
+                elapsed_hours, dia_hours
+            ) == calculate_insulin_remaining(elapsed_hours, _BILINEAR_FIT_DIA_HOURS)
+
+    @pytest.mark.parametrize("dia_hours", [3.0, 3.5, 4.0, 6.0, 8.0])
+    def test_calculate_remaining_decreases_monotonically(self, dia_hours):
+        """Remaining insulin does not grow over time, minute by minute.
+
+        oref0's fit has two bumps (about 4e-5 across the peak and about
+        1e-4 just before the end of the DIA), so a tiny tolerance applies.
+        """
+        minutes = int(dia_hours * 60)
+        remaining = [
+            calculate_insulin_remaining(m / 60.0, dia_hours) for m in range(minutes + 1)
+        ]
+        oref0_fit_ripple = 2e-4
+        for earlier, later in pairwise(remaining):
+            assert later <= earlier + oref0_fit_ripple
+        assert remaining[0] == 1.0
+        assert remaining[-1] == 0.0
 
     def test_calculate_remaining_with_custom_dia(self):
         """Test with a custom DIA value."""
@@ -1285,6 +1335,57 @@ class TestNonPumpDoseProjection:
         # 1.0 * remaining(30min) = 0.954 (the bolus cut against itself).
         assert data["confirmed_iob"] == 1.0
         assert data["projected_iob"] == pytest.approx(2.83, rel=0.05)
+
+    async def test_short_dia_is_raised_to_curve_minimum(self, db_session):
+        """A configured DIA under 3 h is projected with oref0's 3 h floor.
+
+        The 2.5 h dose also checks the dose window uses the raised DIA.
+        """
+        user, email, password = await _create_user(db_session, "iob_short_dia")
+        now = datetime.now(UTC)
+        db_session.add(
+            InsulinConfig(
+                user_id=user.id,
+                insulin_type="custom",
+                dia_hours=2.0,
+                onset_minutes=15.0,
+            )
+        )
+        db_session.add(
+            PumpEvent(
+                user_id=user.id,
+                event_type=PumpEventType.BOLUS,
+                event_timestamp=now - timedelta(hours=1),
+                units=4.0,
+                iob_at_event=None,
+                received_at=now,
+                source="glooko",
+                ns_id=_unique_ns_id("glooko-short-dia"),
+                metadata_json={"glooko_stream": "insulins", "device_delivered": True},
+            )
+        )
+        db_session.add(
+            PumpEvent(
+                user_id=user.id,
+                event_type=PumpEventType.BOLUS,
+                event_timestamp=now - timedelta(hours=2.5),
+                units=10.0,
+                iob_at_event=None,
+                received_at=now,
+                source="glooko",
+                ns_id=_unique_ns_id("glooko-short-dia-old"),
+                metadata_json={"glooko_stream": "insulins", "device_delivered": True},
+            )
+        )
+        await db_session.commit()
+
+        response = await _fetch_projection(email, password)
+        assert response.status_code == 200
+
+        # DIA 3 h: 4 U at 1 h keeps 0.7111 and 10 U at 2.5 h keeps 0.0397,
+        # 3.24 U in all. Unfloored DIA 2 h: 4 * 0.4048 and the older dose
+        # outside the window, 1.62 U.
+        assert response.json()["projected_iob"] == pytest.approx(3.24, abs=0.02)
 
     async def test_pen_only_user_unaffected(self, db_session):
         """Pen-only users (no anchor) keep the honest is_estimated path."""

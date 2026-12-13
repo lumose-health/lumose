@@ -38,33 +38,24 @@ id = "GHSA-3qf3-8w2g-rqmx"
 ignoreUntil = 2027-01-01T00:00:00Z
 reason = "Not exploitable: access and refresh decoders explicitly allow only HS256 and verify with the symmetric application secret; no asymmetric JWT public key or RS*/ES* algorithm enters this path. No patched python-jose release exists; migration to PyJWT is tracked in #673."
 
-# deepmerge 4.3.1 -- GHSA-gcqx-w48m-w2h4 (prototype poisoning in mergeObject()
-# when merging attacker-supplied objects). No patched release exists (4.3.1 is
-# the latest and is listed as last_affected). Not reachable here:
-#   * deepmerge is only a dev dependency, pulled in by jest-config 29.7.0.
-#   * jest-config calls it once, in normalize.js, to merge a preset's `globals`
-#     with the `globals` from our own apps/web/jest.config.js. Both inputs are
-#     repository-authored test configuration, never user or network data.
-#   * The production image copies only the Next.js standalone output, so jest
-#     and deepmerge never ship.
-[[IgnoredVulns]]
-id = "GHSA-gcqx-w48m-w2h4"
-ignoreUntil = 2027-01-01T00:00:00Z
-reason = "No patched deepmerge release. Dev-only via jest-config 29.7.0, which merges globals from the repository's own jest.config.js (normalize.js); no untrusted input reaches it and it is not in the production image."
-
-# minimatch 3.1.5 and 5.1.9 -- GHSA-g3hv-75wg-m249 (globParts amplification in
-# firstPhasePreProcess() when optimizationLevel >= 2). The advisory range starts
-# at 0, but those two lines do not contain the vulnerable code: there is no
-# firstPhasePreProcess() or optimizationLevel in either package (checked in
-# node_modules). The 10.x copies that do have it are gone: glob is pinned to
-# 14.x under @sentry/bundler-plugins (which brings minimatch 11) and minimatch
-# is pinned to 11.x under @typescript-eslint/typescript-estree, both in
-# apps/web/package.json. The remaining copies are dev-only (eslint 9 and its
-# plugins via minimatch@3, openapi-typescript via @redocly/openapi-core, which
-# pins minimatch 5.1.9) and only match repository-authored lint config and file
-# paths. Those consumers call minimatch as a function; the callable export was
-# dropped in minimatch 9, so forcing the fixed 11.x line on them would break them.
-[[IgnoredVulns]]
-id = "GHSA-g3hv-75wg-m249"
-ignoreUntil = 2027-01-01T00:00:00Z
-reason = "Only minimatch 3.1.5 and 5.1.9 remain (10.x copies replaced by 11.x). Neither contains firstPhasePreProcess()/optimizationLevel, the vulnerable code; both are dev-only (eslint, openapi-typescript) on repository-authored patterns, and they need the callable export that minimatch 9+ (including the fixed 11.x) no longer has."
+# glob 7.2.3 -- GHSA-c6wh-w8c3-cv3g (an absolute `ignore` pattern is dropped when
+# the root/cwd path contains braces). The advisory range starts at 0, but 7.x
+# does not contain the vulnerable code: the bug is in the Ignore class added in
+# glob 9 (src/ignore.ts), which pastes the escaped root path into a pattern
+# string and re-parses it. glob 7 compiles each ignore pattern as written
+# (common.js ignoreMap) and never builds patterns from the root path. The 14.x
+# copy is updated to the fixed release. The 7.x copies are dev-only, in jest
+# 29's dependency tree (@jest/reporters, jest-config, jest-runtime, and
+# test-exclude via babel-plugin-istanbul), and only match repository-authored
+# test paths. They use the glob 7 sync and callback API, so forcing 14.x on
+# them is not a safe substitute.
+# The override is scoped to npm glob 7.2.3, so an affected 9.x-14.0.5 copy
+# would still fail the scan. It also hides any other advisory filed against
+# 7.2.3 until it expires, so check osv.dev for glob 7.2.3 before renewing it.
+[[PackageOverrides]]
+name = "glob"
+version = "7.2.3"
+ecosystem = "npm"
+vulnerability.ignore = true
+effectiveUntil = 2027-01-01T00:00:00Z
+reason = "GHSA-c6wh-w8c3-cv3g: 7.x has no Ignore class and never re-parses the root path into an ignore pattern, the vulnerable code; dev-only via jest 29 on repository-authored test paths, and it relies on the glob 7 API."

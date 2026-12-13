@@ -84,17 +84,22 @@ packages = ["src"]
 #
 # cryptography is transitive through python-jose[cryptography] and tconnectsync. Floor it at
 # 50.0.0 because PYSEC-2026-3552, PYSEC-2026-3553, and PYSEC-2026-3554 affect 48.0.1.
+#
+# soupsieve is transitive through beautifulsoup4, which accepts any release from
+# 1.6.1. Floor it at 4.0.0 because GHSA-mmhr-3c5m-f64f affects every earlier
+# release. bs4 only calls soupsieve for .select(), which we never use, so the
+# jump from 2.x to 4.x does not reach our code.
 constraint-dependencies = [
     "anyio>=4.14.2,<5",
     "certifi>=2026.10.18",
     "cryptography>=50.0.0,<51",
-    "dnspython>=2.9.0,<3",
-    "filelock>=4.2.1,<5",
+    "dnspython>=2.9.2,<3",
+    "filelock>=4.3.0,<5",
     "fsspec>=2026.6.0",
     "mako>=1.4.2,<2",
     "oauthlib>=4.0.0,<5",
     "pyasn1>=0.6.5,<1",
-    "soupsieve>=2.9.0,<3",
+    "soupsieve>=4.0.0,<5",
     "urllib3>=2.8.0,<3",
 ]
 override-dependencies = ["pillow>=13.0.0,<14", "pyjwt>=2.15.0,<3"]

@@ -1,5 +1,45 @@
 # Changelog
 
+## 2026-12-13
+
+### 🌐 Web
+
+#### 🐛 Bug Fixes
+
+- fix(deps): clear OSV advisories in the API, web and connect-helper lockfiles [@jlengelbrecht](https://github.com/jlengelbrecht) ([#1077](https://github.com/lumose-health/lumose/pull/1077))
+- fix(onboarding): skip out-of-range Nightscout DIA [@jlengelbrecht](https://github.com/jlengelbrecht) ([#1069](https://github.com/lumose-health/lumose/pull/1069))
+- fix: import AndroidAPS glucose and page Nightscout fetches [@jlengelbrecht](https://github.com/jlengelbrecht) ([#1067](https://github.com/lumose-health/lumose/pull/1067))
+- fix(security): finish the repo rename in the secrets audit and links [@jlengelbrecht](https://github.com/jlengelbrecht) ([#1066](https://github.com/lumose-health/lumose/pull/1066))
+
+#### 📝 Other Changes
+
+- Persist nullable basal estimate status [@jlengelbrecht](https://github.com/jlengelbrecht) ([#1073](https://github.com/lumose-health/lumose/pull/1073))
+- Fix temp basal duration in insulin summaries [@jlengelbrecht](https://github.com/jlengelbrecht) ([#1072](https://github.com/lumose-health/lumose/pull/1072))
+- Fix temp basal duration in daily briefs [@jlengelbrecht](https://github.com/jlengelbrecht) ([#1070](https://github.com/lumose-health/lumose/pull/1070))
+- chore: sync release 0.16.0 from main to develop [@glycemicgpt-merge](https://github.com/glycemicgpt-merge) ([#1063](https://github.com/lumose-health/lumose/pull/1063))
+
+### 📡 API
+
+#### 💥 Breaking Changes
+
+- fix(api): use oref0 bilinear IoB decay curve in calculate_insulin_remaining [@rtmalikian](https://github.com/rtmalikian) ([#1076](https://github.com/lumose-health/lumose/pull/1076))
+- fix(api): backfill bg_at_event from primary CGM source [@rtmalikian](https://github.com/rtmalikian) ([#1071](https://github.com/lumose-health/lumose/pull/1071))
+- fix(api): fall back to profile units for Nightscout treatment glucose [@rtmalikian](https://github.com/rtmalikian) ([#1064](https://github.com/lumose-health/lumose/pull/1064))
+
+#### 🐛 Bug Fixes
+
+- fix(api): support EU CareLink historical imports [@jlengelbrecht](https://github.com/jlengelbrecht) ([#1074](https://github.com/lumose-health/lumose/pull/1074))
+
+### 🏗️ Infrastructure
+
+#### 📝 Other Changes
+
+- ci: publish container images under lumose names alongside glycemicgpt [@jlengelbrecht](https://github.com/jlengelbrecht) ([#1065](https://github.com/lumose-health/lumose/pull/1065))
+- chore: sync changelog update from main to develop [@glycemicgpt-merge](https://github.com/glycemicgpt-merge) ([#1062](https://github.com/lumose-health/lumose/pull/1062))
+
+<!-- changelog-cutoff:2026-12-13T09:33:35Z -->
+
+
 ## 2026-11-05
 
 ### 🌐 Web

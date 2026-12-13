@@ -6,11 +6,13 @@ Request and response schemas for daily brief generation and retrieval.
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class InsulinBreakdown(BaseModel):
     """Breakdown of insulin delivery by type."""
+
+    _basal_estimate_evaluated: bool = PrivateAttr(default=False)
 
     bolus_units: float = Field(default=0.0, description="Manual bolus insulin (units)")
     bolus_count: int = Field(default=0, description="Number of manual boluses")
@@ -27,6 +29,15 @@ class InsulinBreakdown(BaseModel):
     basal_units: float = Field(
         default=0.0,
         description="Estimated basal delivery (rate x time integration)",
+    )
+    basal_estimate_complete: bool = Field(
+        default=True,
+        description=(
+            "False when stored basal data includes an unknown rate, an unbounded "
+            "suspend, or a gap of at least one minute without a known rate. Some "
+            "sources do not report every rate change, so true means complete for "
+            "the stored data"
+        ),
     )
     basal_injection_units: float = Field(
         default=0.0,
@@ -76,6 +87,13 @@ class DailyBriefResponse(BaseModel):
     readings_count: int
     correction_count: int
     total_insulin: float | None
+    basal_estimate_complete: bool | None = Field(
+        default=None,
+        description=(
+            "Whether evaluated basal intervals were complete; null means no "
+            "basal interval was evaluated"
+        ),
+    )
     ai_summary: str
     ai_model: str
     ai_provider: str

@@ -449,7 +449,26 @@ class TestBuildSettingsSection:
 
         assert "humalog" in result
         assert "DIA: 4.0h" in result
+        assert "IoB is calculated with" not in result
         assert "Onset: 15 minutes" in result
+
+    @pytest.mark.asyncio
+    async def test_short_dia_notes_iob_floor(self):
+        mock_config = MagicMock()
+        mock_config.insulin_type = "custom"
+        mock_config.dia_hours = 2.0
+        mock_config.onset_minutes = 15.0
+
+        db = AsyncMock()
+        mock_range_result = MagicMock()
+        mock_range_result.scalar_one_or_none.return_value = None
+        mock_config_result = MagicMock()
+        mock_config_result.scalar_one_or_none.return_value = mock_config
+        db.execute = AsyncMock(side_effect=[mock_range_result, mock_config_result])
+
+        result = await build_settings_section(db, uuid.uuid4())
+
+        assert "DIA: 2.0h (IoB is calculated with 3.0h)" in result
 
 
 def make_pump_profile(

@@ -28,7 +28,11 @@ from src.core.units import (
 from src.logging_config import get_logger
 from src.services.alert_notifier import trend_description
 from src.services.glucose_citation import verify_glucose_citations
-from src.services.iob_projection import get_iob_projection, get_user_dia
+from src.services.iob_projection import (
+    MIN_CURVE_DIA_HOURS,
+    get_iob_projection,
+    get_user_dia,
+)
 from src.services.meal_citation import AllowedCarb, verify_carb_citations
 from src.services.meal_intelligence import is_meal_intelligence_enabled
 from src.vision.carb_contract import (
@@ -867,9 +871,10 @@ async def build_settings_section(
     )
     insulin_config = config_result.scalar_one_or_none()
     if insulin_config:
-        parts.append(
-            f"- Insulin: {insulin_config.insulin_type}, DIA: {insulin_config.dia_hours}h"
-        )
+        dia_line = f"- Insulin: {insulin_config.insulin_type}, DIA: {insulin_config.dia_hours}h"
+        if insulin_config.dia_hours < MIN_CURVE_DIA_HOURS:
+            dia_line += f" (IoB is calculated with {MIN_CURVE_DIA_HOURS}h)"
+        parts.append(dia_line)
         parts.append(f"- Onset: {insulin_config.onset_minutes:.0f} minutes")
 
     if not parts:

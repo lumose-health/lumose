@@ -5405,6 +5405,11 @@ export interface components {
             ai_summary: string;
             /** Average Glucose */
             average_glucose: number;
+            /**
+             * Basal Estimate Complete
+             * @description Whether evaluated basal intervals were complete; null means no basal interval was evaluated
+             */
+            basal_estimate_complete?: boolean | null;
             /** Correction Count */
             correction_count: number;
             /**
@@ -6852,6 +6857,12 @@ export interface components {
          */
         InsulinSummaryResponse: {
             /**
+             * Basal Estimate Complete
+             * @description False when stored basal data includes an unknown rate, an unbounded suspend, or a gap of at least one minute without a known rate. Some sources do not report every rate change, so true means complete for the stored data
+             * @default true
+             */
+            basal_estimate_complete: boolean;
+            /**
              * Basal Injection Count
              * @description Total long-acting basal injections in period
              * @default 0
@@ -8280,6 +8291,11 @@ export interface components {
             treatments_inserted_glucose: number;
             /** Treatments Inserted Pump */
             treatments_inserted_pump: number;
+            /**
+             * Truncated Collections
+             * @description Collections with backlog remaining after this bounded sync
+             */
+            truncated_collections?: string[];
         };
         /**
          * NightscoutProfileSegmentDTO
@@ -8488,6 +8504,8 @@ export interface components {
             field: string;
             /** Proposed Value */
             proposed_value?: number | null;
+            /** Reason */
+            reason?: string | null;
         };
         /**
          * OnboardingScheduleFieldDerivation

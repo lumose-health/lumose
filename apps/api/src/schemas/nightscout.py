@@ -338,6 +338,10 @@ class NightscoutManualSyncResponse(BaseModel):
     devicestatuses_failed: int
     profile_synced: bool
     duration_ms: int
+    truncated_collections: list[str] = Field(
+        default_factory=list,
+        description="Collections with backlog remaining after this bounded sync",
+    )
     error: str | None = Field(
         default=None,
         description="Human-readable failure reason when status != ok",
@@ -540,6 +544,7 @@ class OnboardingNumericFieldDerivation(BaseModel):
     current_value: float | None = Field(default=None, gt=0)
     proposed_value: float | None = Field(default=None, gt=0)
     default_checked: bool = False
+    reason: str | None = None
 
 
 class OnboardingScheduleFieldDerivation(BaseModel):

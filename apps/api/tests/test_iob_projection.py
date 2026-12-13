@@ -5,6 +5,7 @@ Tests the insulin decay curve calculations and IoB projection endpoint.
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config import settings
 from src.core.security import hash_password
 from src.main import app
+from src.models.insulin_config import InsulinConfig
 from src.models.nightscout_connection import (
     NightscoutApiVersion,
     NightscoutAuthType,
@@ -23,6 +25,8 @@ from src.models.pump_data import PumpEvent, PumpEventType
 from src.models.user import User, UserRole
 from src.services.cgm_source import nightscout_source
 from src.services.iob_projection import (
+    _BILINEAR_FIT_DIA_HOURS,
+    _BILINEAR_PEAK_MINUTES,
     _DOSE_EVENT_TYPES,
     _MAX_SINGLE_DOSE_UNITS,
     INSULIN_DIA_HOURS,
@@ -136,28 +140,91 @@ class TestInsulinDecayCurve:
         assert remaining == 0.0
 
     def test_calculate_remaining_at_half_dia(self):
-        """At half DIA (2 hours), should have ~75% remaining (parabolic decay)."""
+        """At half DIA (2 hours), should have ~41% remaining (oref0 bilinear)."""
         remaining = calculate_insulin_remaining(2.0)
-        # t_ratio = 2/4 = 0.5, remaining = 1 - 0.5^2 = 0.75
-        assert remaining == pytest.approx(0.75, rel=0.01)
+        # oref0 bilinear, DIA 4h: scaled 90 min past peak, x2 = 3
+        assert remaining == pytest.approx(0.4048, rel=0.01)
 
     def test_calculate_remaining_at_one_hour(self):
-        """At 1 hour, should have ~94% remaining."""
+        """At 1 hour, should have ~83% remaining (oref0 bilinear)."""
         remaining = calculate_insulin_remaining(1.0)
-        # t_ratio = 1/4 = 0.25, remaining = 1 - 0.25^2 = 0.9375
-        assert remaining == pytest.approx(0.9375, rel=0.01)
+        # oref0 bilinear, DIA 4h: scaled 45 min pre-peak, x1 = 10
+        assert remaining == pytest.approx(0.8333, rel=0.01)
 
     def test_calculate_remaining_at_three_hours(self):
-        """At 3 hours, should have ~44% remaining."""
+        """At 3 hours, should have ~10% remaining (oref0 bilinear)."""
         remaining = calculate_insulin_remaining(3.0)
-        # t_ratio = 3/4 = 0.75, remaining = 1 - 0.75^2 = 0.4375
-        assert remaining == pytest.approx(0.4375, rel=0.01)
+        # oref0 bilinear, DIA 4h: scaled 135 min past peak, x2 = 12
+        assert remaining == pytest.approx(0.0953, rel=0.01)
+
+    @pytest.mark.parametrize(
+        ("dia_hours", "elapsed_hours", "expected"),
+        [
+            # Values from oref0 lib/iob/calculate.js (88cf032a), bilinear
+            # curve, evaluated in node for a 1 U dose.
+            (3.0, 1.0, 0.711088),
+            (3.0, 2.0, 0.174626),
+            (3.5, 1.0, 0.785017),
+            (3.5, 2.0, 0.294472),
+            (3.5, 3.0, 0.028247),
+            (4.0, 1.0, 0.833320),
+            (4.0, 2.0, 0.404768),
+            (4.0, 3.0, 0.095276),
+            (8.0, 1.0, 0.954163),
+            (8.0, 4.0, 0.404768),
+            (8.0, 6.0, 0.095276),
+        ],
+    )
+    def test_calculate_remaining_matches_oref0_across_dia(
+        self, dia_hours, elapsed_hours, expected
+    ):
+        """The port matches oref0 across the supported DIA range."""
+        remaining = calculate_insulin_remaining(elapsed_hours, dia_hours)
+        assert remaining == pytest.approx(expected, abs=1e-5)
+
+    @pytest.mark.parametrize("dia_hours", [3.0, 4.0, 8.0])
+    def test_calculate_remaining_halves_meet_at_peak(self, dia_hours):
+        """Both halves of the curve agree at the DIA-scaled peak.
+
+        They differ by about 4e-5 there (oref0's fit), so the check sits
+        just either side of the peak with a matching tolerance.
+        """
+        peak_hours = _BILINEAR_PEAK_MINUTES / 60.0 * dia_hours / _BILINEAR_FIT_DIA_HOURS
+        before = calculate_insulin_remaining(peak_hours - 1e-6, dia_hours)
+        after = calculate_insulin_remaining(peak_hours + 1e-6, dia_hours)
+        assert before == pytest.approx(0.55552, abs=1e-4)
+        assert after == pytest.approx(before, abs=1e-4)
+
+    @pytest.mark.parametrize("dia_hours", [2.0, 2.5])
+    def test_calculate_remaining_raises_short_dia_to_fit(self, dia_hours):
+        """A DIA below the fitted 3 h is treated as 3 h, as oref0 does."""
+        for elapsed_hours in (0.5, 1.0, 2.0, 2.5):
+            assert calculate_insulin_remaining(
+                elapsed_hours, dia_hours
+            ) == calculate_insulin_remaining(elapsed_hours, _BILINEAR_FIT_DIA_HOURS)
+
+    @pytest.mark.parametrize("dia_hours", [3.0, 3.5, 4.0, 6.0, 8.0])
+    def test_calculate_remaining_decreases_monotonically(self, dia_hours):
+        """Remaining insulin does not grow over time, minute by minute.
+
+        oref0's fit has two bumps (about 4e-5 across the peak and about
+        1e-4 just before the end of the DIA), so a tiny tolerance applies.
+        """
+        minutes = int(dia_hours * 60)
+        remaining = [
+            calculate_insulin_remaining(m / 60.0, dia_hours) for m in range(minutes + 1)
+        ]
+        oref0_fit_ripple = 2e-4
+        for earlier, later in pairwise(remaining):
+            assert later <= earlier + oref0_fit_ripple
+        assert remaining[0] == 1.0
+        assert remaining[-1] == 0.0
 
     def test_calculate_remaining_with_custom_dia(self):
         """Test with a custom DIA value."""
         remaining = calculate_insulin_remaining(3.0, dia_hours=6.0)
-        # t_ratio = 3/6 = 0.5, remaining = 1 - 0.5^2 = 0.75
-        assert remaining == pytest.approx(0.75, rel=0.01)
+        # oref0 bilinear scales by 3.0/DIA: 3h at DIA 6h == 2h at DIA 4h
+        assert remaining == pytest.approx(0.4048, rel=0.01)
 
 
 class TestIoBActivityCurve:
@@ -200,17 +267,17 @@ class TestProjectIoB:
         confirmed_at = datetime.now(UTC) - timedelta(hours=1)
         now = datetime.now(UTC)
         projected = project_iob(2.5, confirmed_at, now)
-        # At 1 hour, ~93.75% should remain
-        expected = 2.5 * 0.9375
+        # At 1 hour, ~83% should remain (oref0 bilinear)
+        expected = 2.5 * 0.8333
         assert projected == pytest.approx(expected, rel=0.01)
 
     def test_project_iob_two_hours_elapsed(self):
-        """After 2 hours, IoB should be ~75%."""
+        """After 2 hours, IoB should be ~41% (oref0 bilinear)."""
         confirmed_at = datetime.now(UTC) - timedelta(hours=2)
         now = datetime.now(UTC)
         projected = project_iob(2.5, confirmed_at, now)
-        # At 2 hours, ~75% should remain
-        expected = 2.5 * 0.75
+        # At 2 hours, ~41% should remain
+        expected = 2.5 * 0.4048
         assert projected == pytest.approx(expected, rel=0.01)
 
     def test_project_iob_after_dia(self):
@@ -226,7 +293,7 @@ class TestProjectIoB:
         future = now + timedelta(hours=1)
         # Start with 2.5u now, project to 1 hour from now
         projected = project_iob(2.5, now, future)
-        expected = 2.5 * 0.9375
+        expected = 2.5 * 0.8333
         assert projected == pytest.approx(expected, rel=0.01)
 
     def test_project_iob_zero_confirmed(self):
@@ -241,22 +308,22 @@ class TestSumIoBFromDoses:
     """Tests for the dose-summation pure function."""
 
     def test_single_recent_bolus(self):
-        """A bolus delivered 1 hour ago should retain ~94% of its insulin."""
+        """A bolus delivered 1 hour ago should retain ~83% of its insulin."""
         now = datetime.now(UTC)
         doses = [(now - timedelta(hours=1), 2.0)]
         iob = _sum_iob_from_doses(doses, now)
-        # 2.0 * 0.9375 = 1.875
-        assert iob == pytest.approx(1.875, rel=0.01)
+        # 2.0 * 0.8333 = 1.6666
+        assert iob == pytest.approx(1.6666, rel=0.01)
 
     def test_multiple_boluses(self):
         """Multiple boluses within DIA window should sum their remaining insulin."""
         now = datetime.now(UTC)
         doses = [
-            (now - timedelta(hours=1), 2.0),  # 2.0 * 0.9375 = 1.875
-            (now - timedelta(hours=2), 3.0),  # 3.0 * 0.75 = 2.25
+            (now - timedelta(hours=1), 2.0),  # 2.0 * 0.8333 = 1.6666
+            (now - timedelta(hours=2), 3.0),  # 3.0 * 0.4048 = 1.2144
         ]
         iob = _sum_iob_from_doses(doses, now)
-        assert iob == pytest.approx(1.875 + 2.25, rel=0.01)
+        assert iob == pytest.approx(1.6666 + 1.2144, rel=0.01)
 
     def test_dose_outside_dia_contributes_zero(self):
         """A dose delivered beyond DIA hours ago should contribute 0."""
@@ -560,8 +627,8 @@ class TestIoBProjectionEndpoint:
         assert response.status_code == 200
 
         data = response.json()
-        # After 2 hours, ~75% should remain (4.0 * 0.75 = 3.0)
-        assert data["projected_iob"] == pytest.approx(3.0, rel=0.1)
+        # After 2 hours, ~41% should remain (4.0 * 0.4048 = 1.62)
+        assert data["projected_iob"] == pytest.approx(1.62, rel=0.1)
         # 30 min ahead should be less
         assert data["projected_30min"] < data["projected_iob"]
         # 60 min ahead should be even less
@@ -598,12 +665,12 @@ class TestIoBProjectionEndpoint:
         assert response.status_code == 200
         data = response.json()
 
-        # pump_component: 2.0 * remaining(1h, 4h) = 2.0 * 0.9375 = 1.875
-        # post_component: 3.0 * remaining(0.5h, 4h) = 3.0 * 0.984375 = 2.953
-        # total ≈ 4.83
-        # Without the fix, this would just be 1.875 (ignoring the 3.0u bolus)
+        # pump_component: 2.0 * remaining(1h, 4h) = 2.0 * 0.8333 = 1.6666
+        # post_component: 3.0 * remaining(0.5h, 4h) = 3.0 * 0.9542 = 2.8625
+        # total ≈ 4.53
+        # Without the fix, this would just be 1.6666 (ignoring the 3.0u bolus)
         assert data["projected_iob"] > 4.0
-        assert data["projected_iob"] == pytest.approx(4.83, rel=0.1)
+        assert data["projected_iob"] == pytest.approx(4.53, rel=0.1)
         assert data["confirmed_iob"] == 2.0
 
     async def test_iob_no_double_counting(self, db_session):
@@ -637,11 +704,11 @@ class TestIoBProjectionEndpoint:
         assert response.status_code == 200
         data = response.json()
 
-        # pump_component: 3.0 * remaining(1h, 4h) = 3.0 * 0.9375 = 2.8125
+        # pump_component: 3.0 * remaining(1h, 4h) = 3.0 * 0.8333 = 2.5
         # post_component: 0 (old_bolus is BEFORE snapshot, so excluded)
-        # total ≈ 2.81
-        # If double-counted, it would be 2.81 + 5.0*0.75 = 6.56 (wrong!)
-        assert data["projected_iob"] == pytest.approx(2.81, rel=0.1)
+        # total ≈ 2.50
+        # If double-counted, it would be 2.50 + 5.0*0.4048 = 4.52 (wrong!)
+        assert data["projected_iob"] == pytest.approx(2.50, rel=0.1)
 
     async def test_iob_dose_only_fallback(self, db_session):
         """When no pump confirmation exists, uses pure dose summation."""
@@ -665,8 +732,8 @@ class TestIoBProjectionEndpoint:
         assert response.status_code == 200
         data = response.json()
 
-        # Pure dose sum: 4.0 * remaining(1h, 4h) = 4.0 * 0.9375 = 3.75
-        assert data["projected_iob"] == pytest.approx(3.75, rel=0.1)
+        # Pure dose sum: 4.0 * remaining(1h, 4h) = 4.0 * 0.8333 = 3.33
+        assert data["projected_iob"] == pytest.approx(3.33, rel=0.1)
         assert data["is_estimated"] is True
         assert "estimated" in data["stale_warning"].lower()
 
@@ -693,9 +760,9 @@ class TestIoBProjectionEndpoint:
         assert response.status_code == 200
         data = response.json()
 
-        # Should only be the decayed snapshot (3.0 * 0.9375 = 2.81)
-        # NOT snapshot + dose (which would be 2.81 + 5.0*0.9375 = 7.5)
-        assert data["projected_iob"] == pytest.approx(2.81, rel=0.1)
+        # Should only be the decayed snapshot (3.0 * 0.8333 = 2.50)
+        # NOT snapshot + dose (which would be 2.50 + 5.0*0.8333 = 6.67)
+        assert data["projected_iob"] == pytest.approx(2.50, rel=0.1)
 
     async def test_iob_fetch_excludes_non_bolus_events(self, db_session):
         """Basal and other non-bolus events are excluded from dose summation."""
@@ -737,9 +804,9 @@ class TestIoBProjectionEndpoint:
         assert response.status_code == 200
         data = response.json()
 
-        # Should only be decayed snapshot: 1.0 * remaining(2h, 4h) = 1.0 * 0.75 = 0.75
+        # Should only be decayed snapshot: 1.0 * remaining(2h, 4h) = 1.0 * 0.4048 = 0.40
         # Basal and suspend events should NOT contribute
-        assert data["projected_iob"] == pytest.approx(0.75, rel=0.1)
+        assert data["projected_iob"] == pytest.approx(0.40, rel=0.1)
         assert data["is_estimated"] is False
 
 
@@ -829,7 +896,8 @@ class TestNightscoutDoseDeduplication:
         )
 
         assert sorted(dose.units for dose in doses) == [2.0, 3.0]
-        assert _dose_iob(doses, reference_time) == pytest.approx(4.6875)
+        # Both doses 1h old: 5.0 * remaining(1h) = 5.0 * 0.8333 = 4.1666
+        assert _dose_iob(doses, reference_time) == pytest.approx(4.1666)
 
     async def test_null_ns_id_and_non_nightscout_dose_are_unaffected(self, db_session):
         user, _, _ = await _create_user(db_session, "iob_ns_unaffected")
@@ -867,7 +935,8 @@ class TestNightscoutDoseDeduplication:
         )
 
         assert sorted(dose.units for dose in doses) == [2.0, 3.0]
-        assert _dose_iob(doses, reference_time) == pytest.approx(4.125)
+        # 2.0 * remaining(1h) + 3.0 * remaining(2h) = 1.66664 + 1.214304 = 2.880944
+        assert _dose_iob(doses, reference_time) == pytest.approx(2.880944)
 
 
 @pytest.mark.asyncio
@@ -877,8 +946,8 @@ class TestNonPumpDoseProjection:
     exists -- the anchor's writer never knew about them.
     """
 
-    # Decay reference (parabolic, DIA=4h): remaining(0.5h) = 0.984375,
-    # remaining(1h) = 0.9375, remaining(2h) = 0.75.
+    # Decay reference (oref0 bilinear, DIA=4h): remaining(0.5h) = 0.9542,
+    # remaining(1h) = 0.8333, remaining(2h) = 0.4048.
 
     async def test_basal_injection_does_not_enter_projected_iob(self, db_session):
         """Behavioral pin: a long-acting BASAL_INJECTION must NOT contribute to
@@ -912,12 +981,12 @@ class TestNonPumpDoseProjection:
         response = await _fetch_projection(email, password)
         assert response.status_code == 200
         projected = response.json()["projected_iob"]
-        # Projected IoB is exactly the 4 U bolus decaying (parabolic, DIA=4h):
-        # 4.0 * remaining(0.5h) = 4.0 * 0.984375 = 3.9375. The 20 U basal
+        # Projected IoB is exactly the 4 U bolus decaying (oref0 bilinear, DIA=4h):
+        # 4.0 * remaining(0.5h) = 4.0 * 0.9542 = 3.8167. The 20 U basal
         # injection contributes nothing -- if it had leaked into the rapid-acting
         # model the total would balloon past 20, so pinning the bolus-only value
         # guards both the exclusion and the bolus contribution itself.
-        assert projected == pytest.approx(3.9375, rel=0.02)
+        assert projected == pytest.approx(3.82, rel=0.02)
 
     async def test_pen_dose_before_pump_anchor_counts(self, db_session):
         """THE BUG: a pen dose at-or-before the anchor must not vanish.
@@ -957,9 +1026,9 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # pump anchor: 2.0 * remaining(0.5h) = 1.96875
-        # pen dose:    4.0 * remaining(1h)   = 3.75  (pre-fix: 0)
-        assert data["projected_iob"] == pytest.approx(5.72, rel=0.05)
+        # pump anchor: 2.0 * remaining(0.5h) = 1.9083
+        # pen dose:    4.0 * remaining(1h)   = 3.3333  (pre-fix: 0)
+        assert data["projected_iob"] == pytest.approx(5.24, rel=0.05)
         assert data["is_estimated"] is False
 
     async def test_pen_dose_exactly_at_anchor_counts(self, db_session):
@@ -996,8 +1065,8 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # anchor: 1.5 * 0.9375 = 1.40625; pen: 2.0 * 0.9375 = 1.875
-        assert data["projected_iob"] == pytest.approx(3.28, rel=0.05)
+        # anchor: 1.5 * 0.8333 = 1.25; pen: 2.0 * 0.8333 = 1.6667
+        assert data["projected_iob"] == pytest.approx(2.92, rel=0.05)
 
     async def test_pen_dose_older_than_dia_contributes_zero(self, db_session):
         """A pen dose beyond the DIA window is fully decayed -- no effect."""
@@ -1031,8 +1100,8 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # Only the anchor: 1.0 * remaining(0.5h) = 0.984375
-        assert data["projected_iob"] == pytest.approx(0.98, rel=0.05)
+        # Only the anchor: 1.0 * remaining(0.5h) = 0.9542
+        assert data["projected_iob"] == pytest.approx(0.95, rel=0.05)
 
     async def test_glooko_pump_bolus_not_double_counted(self, db_session):
         """DOUBLE-COUNT REGRESSION: a Glooko PUMP-stream bolus before the
@@ -1068,9 +1137,9 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # Anchor only: 3.0 * remaining(0.5h) = 2.953
-        # Double-counting would add 5.0 * 0.75 = 3.75 on top (~6.7)
-        assert data["projected_iob"] == pytest.approx(2.95, rel=0.05)
+        # Anchor only: 3.0 * remaining(0.5h) = 2.8625
+        # Double-counting would add 5.0 * 0.4048 = 2.024 on top (~4.89)
+        assert data["projected_iob"] == pytest.approx(2.86, rel=0.05)
 
     async def test_pen_dose_after_anchor_counted_once(self, db_session):
         """A pen dose after the anchor passes both the timestamp rule and
@@ -1105,9 +1174,9 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # anchor: 1.0 * 0.9375 = 0.9375; pen ONCE: 3.0 * 0.984375 = 2.953
-        # Summed twice it would be ~6.84.
-        assert data["projected_iob"] == pytest.approx(3.89, rel=0.05)
+        # anchor: 1.0 * 0.8333 = 0.8333; pen ONCE: 3.0 * 0.9542 = 2.8625
+        # Summed twice it would be ~6.56.
+        assert data["projected_iob"] == pytest.approx(3.70, rel=0.05)
 
     async def test_ns_manual_dose_with_pump_anchor_counts(self, db_session):
         """A Care Portal manual entry is invisible to a pump-hardware anchor."""
@@ -1141,8 +1210,8 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # anchor: 2.0 * 0.984375 = 1.96875; manual: 2.0 * 0.9375 = 1.875
-        assert data["projected_iob"] == pytest.approx(3.84, rel=0.05)
+        # anchor: 2.0 * 0.9542 = 1.9083; manual: 2.0 * 0.8333 = 1.6667
+        assert data["projected_iob"] == pytest.approx(3.58, rel=0.05)
 
     async def test_ns_manual_dose_with_nightscout_anchor_excluded(self, db_session):
         """Conservative rule: against a Nightscout-derived anchor (loop
@@ -1181,8 +1250,8 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # Anchor only: 2.5 * remaining(0.5h) = 2.4609
-        assert data["projected_iob"] == pytest.approx(2.46, rel=0.05)
+        # Anchor only: 2.5 * remaining(0.5h) = 2.3854
+        assert data["projected_iob"] == pytest.approx(2.39, rel=0.05)
 
     async def test_ns_loop_bolus_before_pump_anchor_excluded(self, db_session):
         """A loop-uploaded NS bolus records a pump delivery -- it is inside
@@ -1217,8 +1286,8 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # Anchor only: 2.0 * remaining(0.5h) = 1.96875
-        assert data["projected_iob"] == pytest.approx(1.97, rel=0.05)
+        # Anchor only: 2.0 * remaining(0.5h) = 1.9083
+        assert data["projected_iob"] == pytest.approx(1.91, rel=0.05)
 
     async def test_ns_backfilled_bolus_is_not_the_anchor(self, db_session):
         """An NS bolus whose iob_at_event was backfilled from an older
@@ -1260,12 +1329,63 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # Anchor = BATTERY row: 1.0 * remaining(40min) = 0.9722
-        # Bolus is AFTER that anchor: 2.0 * remaining(30min) = 1.96875
+        # Anchor = BATTERY row: 1.0 * remaining(40min) = 0.9222
+        # Bolus is AFTER that anchor: 2.0 * remaining(30min) = 1.9083
         # Anchoring on the backfilled bolus instead would yield only
-        # 1.0 * remaining(30min) = 0.984 (the bolus cut against itself).
+        # 1.0 * remaining(30min) = 0.954 (the bolus cut against itself).
         assert data["confirmed_iob"] == 1.0
-        assert data["projected_iob"] == pytest.approx(2.94, rel=0.05)
+        assert data["projected_iob"] == pytest.approx(2.83, rel=0.05)
+
+    async def test_short_dia_is_raised_to_curve_minimum(self, db_session):
+        """A configured DIA under 3 h is projected with oref0's 3 h floor.
+
+        The 2.5 h dose also checks the dose window uses the raised DIA.
+        """
+        user, email, password = await _create_user(db_session, "iob_short_dia")
+        now = datetime.now(UTC)
+        db_session.add(
+            InsulinConfig(
+                user_id=user.id,
+                insulin_type="custom",
+                dia_hours=2.0,
+                onset_minutes=15.0,
+            )
+        )
+        db_session.add(
+            PumpEvent(
+                user_id=user.id,
+                event_type=PumpEventType.BOLUS,
+                event_timestamp=now - timedelta(hours=1),
+                units=4.0,
+                iob_at_event=None,
+                received_at=now,
+                source="glooko",
+                ns_id=_unique_ns_id("glooko-short-dia"),
+                metadata_json={"glooko_stream": "insulins", "device_delivered": True},
+            )
+        )
+        db_session.add(
+            PumpEvent(
+                user_id=user.id,
+                event_type=PumpEventType.BOLUS,
+                event_timestamp=now - timedelta(hours=2.5),
+                units=10.0,
+                iob_at_event=None,
+                received_at=now,
+                source="glooko",
+                ns_id=_unique_ns_id("glooko-short-dia-old"),
+                metadata_json={"glooko_stream": "insulins", "device_delivered": True},
+            )
+        )
+        await db_session.commit()
+
+        response = await _fetch_projection(email, password)
+        assert response.status_code == 200
+
+        # DIA 3 h: 4 U at 1 h keeps 0.7111 and 10 U at 2.5 h keeps 0.0397,
+        # 3.24 U in all. Unfloored DIA 2 h: 4 * 0.4048 and the older dose
+        # outside the window, 1.62 U.
+        assert response.json()["projected_iob"] == pytest.approx(3.24, abs=0.02)
 
     async def test_pen_only_user_unaffected(self, db_session):
         """Pen-only users (no anchor) keep the honest is_estimated path."""
@@ -1290,7 +1410,7 @@ class TestNonPumpDoseProjection:
         assert response.status_code == 200
         data = response.json()
 
-        # Pure dose sum: 4.0 * 0.9375 = 3.75
-        assert data["projected_iob"] == pytest.approx(3.75, rel=0.05)
+        # Pure dose sum: 4.0 * 0.8333 = 3.33
+        assert data["projected_iob"] == pytest.approx(3.33, rel=0.05)
         assert data["is_estimated"] is True
         assert "estimated" in data["stale_warning"].lower()

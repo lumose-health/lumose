@@ -49,9 +49,13 @@ reason = "Not exploitable: access and refresh decoders explicitly allow only HS2
 # test-exclude via babel-plugin-istanbul), and only match repository-authored
 # test paths. They use the glob 7 sync and callback API, so forcing 14.x on
 # them is not a safe substitute.
-# The ignore matches the advisory ID in every scanned lockfile, so before
-# renewing it, re-run the scan without it and confirm glob 7.x is the only hit.
-[[IgnoredVulns]]
-id = "GHSA-c6wh-w8c3-cv3g"
-ignoreUntil = 2027-01-01T00:00:00Z
-reason = "Only glob 7.2.3 remains affected (14.x is past the 14.0.6 fix). 7.x has no Ignore class and never re-parses the root path into an ignore pattern, the vulnerable code; it is dev-only via jest 29 on repository-authored test paths and relies on the glob 7 API."
+# The override is scoped to npm glob 7.2.3, so an affected 9.x-14.0.5 copy
+# would still fail the scan. It also hides any other advisory filed against
+# 7.2.3 until it expires, so check osv.dev for glob 7.2.3 before renewing it.
+[[PackageOverrides]]
+name = "glob"
+version = "7.2.3"
+ecosystem = "npm"
+vulnerability.ignore = true
+effectiveUntil = 2027-01-01T00:00:00Z
+reason = "GHSA-c6wh-w8c3-cv3g: 7.x has no Ignore class and never re-parses the root path into an ignore pattern, the vulnerable code; dev-only via jest 29 on repository-authored test paths, and it relies on the glob 7 API."
